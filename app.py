@@ -1,0 +1,437 @@
+"""
+Oncology RAG Chatbot – Streamlit App
+=====================================
+Domain : Healthcare / Pharma
+Sub-domain : Cancer / Oncology
+
+Architecture:
+  Embedding  → OpenAI text-embedding-3-small
+  Vector DB  → FAISS (in-memory, rebuilt on startup from hardcoded docs)
+  LLM        → DeepSeek-chat via DeepSeek API (OpenAI-compatible)
+  Frontend   → Streamlit
+
+Deployment-ready for Streamlit Cloud:
+  - API keys read from st.secrets (Streamlit Cloud) with .env fallback (local).
+  - No local file I/O required beyond this single script + oncology_docs.py.
+"""
+
+import os
+import re
+import textwrap
+from typing import List, Tuple
+
+import streamlit as st
+
+# ── Secrets / env ────────────────────────────────────────────────────────────
+def _get_secret(key: str) -> str:
+    """Read from st.secrets (Streamlit Cloud) or os.environ / .env (local)."""
+    try:
+        return st.secrets[key]
+    except (KeyError, FileNotFoundError):
+        pass
+    # Fallback: load .env locally
+    val = os.environ.get(key, "")
+    if not val:
+        try:
+            from dotenv import load_dotenv
+            load_dotenv()
+            val = os.environ.get(key, "")
+        except ImportError:
+            pass
+    return val
+
+
+# ── Page config (must be first Streamlit call) ───────────────────────────────
+st.set_page_config(
+    page_title="🧬 Oncology RAG Chatbot",
+    page_icon="🧬",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ── Imports that need secrets to be available first ──────────────────────────
+import numpy as np
+
+# ── Knowledge base ────────────────────────────────────────────────────────────
+from oncology_docs import PAGES, get_all_text, get_page_text
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# RAG Engine
+# ══════════════════════════════════════════════════════════════════════════════
+
+CHUNK_SIZE   = 400   # characters
+CHUNK_OVERLAP = 80   # characters
+TOP_K        = 4     # retrieved chunks
+
+
+def chunk_text(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> List[str]:
+    """Split text into overlapping character-level chunks."""
+    chunks = []
+    start = 0
+    while start < len(text):
+        end = start + size
+        chunks.append(text[start:end])
+        start += size - overlap
+    return [c.strip() for c in chunks if c.strip()]
+
+
+def build_corpus() -> Tuple[List[str], List[dict]]:
+    """Build chunks and metadata from PAGES."""
+    chunks, meta = [], []
+    for page in PAGES:
+        full_text = f"=== {page['title']} ===\n{page['content']}"
+        for chunk in chunk_text(full_text):
+            chunks.append(chunk)
+            meta.append({"page": page["page"], "title": page["title"]})
+    return chunks, meta
+
+
+@st.cache_resource(show_spinner="🔬 Building FAISS index (first run only)…")
+def build_faiss_index():
+    """Embed all chunks and store in FAISS. Cached so it runs once per session."""
+    import faiss
+    from openai import OpenAI
+
+    openai_key = _get_secret("OPENAI_API_KEY")
+    if not openai_key:
+        st.error("❌ OPENAI_API_KEY not found. Set it in .env (local) or Streamlit Secrets (cloud).")
+        st.stop()
+
+    client = OpenAI(api_key=openai_key)
+    chunks, meta = build_corpus()
+
+    # Embed in batches of 100
+    embeddings = []
+    batch_size = 100
+    for i in range(0, len(chunks), batch_size):
+        batch = chunks[i : i + batch_size]
+        resp = client.embeddings.create(model="text-embedding-3-small", input=batch)
+        embeddings.extend([e.embedding for e in resp.data])
+
+    dim = len(embeddings[0])
+    matrix = np.array(embeddings, dtype="float32")
+
+    # L2-normalize for cosine similarity
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    matrix = matrix / np.maximum(norms, 1e-10)
+
+    index = faiss.IndexFlatIP(dim)   # Inner product on normalized vectors = cosine
+    index.add(matrix)
+
+    return index, chunks, meta, client, dim
+
+
+def embed_query(client, query: str, dim: int) -> np.ndarray:
+    resp = client.embeddings.create(model="text-embedding-3-small", input=[query])
+    vec = np.array(resp.data[0].embedding, dtype="float32")
+    vec = vec / max(np.linalg.norm(vec), 1e-10)
+    return vec.reshape(1, -1)
+
+
+def retrieve(query: str, index, chunks, meta, client, dim, top_k: int = TOP_K):
+    vec = embed_query(client, query, dim)
+    scores, indices = index.search(vec, top_k)
+    results = []
+    for score, idx in zip(scores[0], indices[0]):
+        results.append({
+            "chunk": chunks[idx],
+            "score": float(score),
+            "page": meta[idx]["page"],
+            "title": meta[idx]["title"],
+        })
+    return results
+
+
+def call_deepseek(messages: List[dict]) -> str:
+    """Call DeepSeek chat API (OpenAI-compatible endpoint)."""
+    import requests
+
+    deepseek_key = _get_secret("DEEPSEEK_API_KEY")
+    if not deepseek_key:
+        st.error("❌ DEEPSEEK_API_KEY not found. Set it in .env (local) or Streamlit Secrets (cloud).")
+        st.stop()
+
+    headers = {
+        "Authorization": f"Bearer {deepseek_key}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": "deepseek-chat",
+        "messages": messages,
+        "temperature": 0.2,
+        "max_tokens": 1024,
+    }
+    resp = requests.post(
+        "https://api.deepseek.com/chat/completions",
+        json=payload,
+        headers=headers,
+        timeout=60,
+    )
+    resp.raise_for_status()
+    return resp.json()["choices"][0]["message"]["content"]
+
+
+def build_prompt(question: str, context_chunks: List[dict]) -> List[dict]:
+    context_text = "\n\n---\n\n".join(
+        f"[Source: Page {c['page']} – {c['title']}]\n{c['chunk']}"
+        for c in context_chunks
+    )
+    system_msg = (
+        "You are an expert oncologist and cancer biologist. "
+        "Answer the user's question ONLY using the provided context excerpts. "
+        "If the answer is not in the context, say so clearly. "
+        "Be precise, cite the page source when relevant, and do not hallucinate."
+    )
+    user_msg = (
+        f"CONTEXT:\n{context_text}\n\n"
+        f"QUESTION: {question}\n\n"
+        "Provide a thorough, well-structured answer based solely on the context above."
+    )
+    return [
+        {"role": "system", "content": system_msg},
+        {"role": "user",   "content": user_msg},
+    ]
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# UI Helpers
+# ══════════════════════════════════════════════════════════════════════════════
+
+SAMPLE_QUESTIONS = [
+    "What are the six hallmarks of cancer?",
+    "How does PARP inhibitor exploit synthetic lethality in BRCA-deficient tumors?",
+    "What is the difference between PD-1, PD-L1, and CTLA-4 inhibitors?",
+    "Explain the TNM staging system with survival rate examples.",
+    "What is a liquid biopsy and what are its limitations?",
+    "How do CDK4/6 inhibitors work and which cancers are they used in?",
+    "What is trastuzumab deruxtecan (T-DXd) and why is it revolutionary for HER2-low breast cancer?",
+    "What is the Warburg Effect and how does it relate to cancer metabolism?",
+    "Which cancer screening tests are recommended and at what ages?",
+    "How do KRAS inhibitors like sotorasib work and for which mutations?",
+]
+
+PAGE_COLORS = {1: "#1a6b4a", 2: "#1a3a6b", 3: "#6b1a3a"}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Main App
+# ══════════════════════════════════════════════════════════════════════════════
+
+def main():
+    # ── Build index (cached) ──────────────────────────────────────────────────
+    index, chunks, meta, openai_client, dim = build_faiss_index()
+
+    # ── Session state ─────────────────────────────────────────────────────────
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+    if "last_sources" not in st.session_state:
+        st.session_state.last_sources = []
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # SIDEBAR
+    # ═════════════════════════════════════════════════════════════════════════
+    with st.sidebar:
+        st.markdown("## 🧬 Oncology RAG Chatbot")
+        st.caption("Powered by OpenAI embeddings + DeepSeek-chat + FAISS")
+        st.divider()
+
+        nav = st.radio(
+            "Navigate",
+            ["💬 Chat", "📄 View Document", "ℹ️ About"],
+            label_visibility="collapsed",
+        )
+
+        st.divider()
+        st.markdown("**💡 Sample Questions**")
+        for q in SAMPLE_QUESTIONS[:6]:
+            if st.button(q, key=f"sq_{hash(q)}", use_container_width=True):
+                st.session_state["prefill_question"] = q
+
+        st.divider()
+        with st.expander("⚙️ Settings"):
+            top_k = st.slider("Retrieved chunks (Top-K)", 2, 8, TOP_K)
+            show_scores = st.checkbox("Show similarity scores", value=True)
+
+        if st.button("🗑️ Clear Chat History", use_container_width=True):
+            st.session_state.messages = []
+            st.session_state.last_sources = []
+            st.rerun()
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # PAGE: CHAT
+    # ═════════════════════════════════════════════════════════════════════════
+    if nav == "💬 Chat":
+        st.markdown("# 🧬 Oncology Knowledge Assistant")
+        st.caption(
+            "Ask any question about **cancer biology, treatments, staging, screening, "
+            "liquid biopsy, or emerging therapies** – answers are grounded in the indexed document."
+        )
+
+        # Render chat history
+        for msg in st.session_state.messages:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+
+        # Pre-fill from sidebar sample question click
+        prefill = st.session_state.pop("prefill_question", "")
+
+        # Chat input
+        user_input = st.chat_input(
+            "Ask about cancer biology, treatment, screening, staging…",
+            key="chat_input",
+        ) or prefill
+
+        if user_input:
+            # Display user message
+            st.session_state.messages.append({"role": "user", "content": user_input})
+            with st.chat_message("user"):
+                st.markdown(user_input)
+
+            # Retrieve + generate
+            with st.chat_message("assistant"):
+                with st.spinner("🔍 Searching knowledge base…"):
+                    retrieved = retrieve(
+                        user_input, index, chunks, meta, openai_client, dim, top_k=top_k
+                    )
+
+                with st.spinner("🤖 DeepSeek is thinking…"):
+                    prompt_messages = build_prompt(user_input, retrieved)
+                    answer = call_deepseek(prompt_messages)
+
+                st.markdown(answer)
+
+                # Source expander
+                with st.expander("📚 Retrieved Context Chunks", expanded=False):
+                    for i, r in enumerate(retrieved, 1):
+                        score_badge = f"`score: {r['score']:.3f}`" if show_scores else ""
+                        st.markdown(
+                            f"**Chunk {i}** – Page {r['page']}: *{r['title']}* {score_badge}"
+                        )
+                        st.text(textwrap.fill(r["chunk"], width=90))
+                        st.divider()
+
+                st.session_state.last_sources = retrieved
+
+            st.session_state.messages.append({"role": "assistant", "content": answer})
+
+        # Show last sources in sidebar if present
+        if st.session_state.last_sources:
+            with st.sidebar:
+                st.divider()
+                st.markdown("**📌 Last Retrieved Pages**")
+                seen = set()
+                for r in st.session_state.last_sources:
+                    key = r["page"]
+                    if key not in seen:
+                        seen.add(key)
+                        col = PAGE_COLORS.get(key, "#555")
+                        st.markdown(
+                            f"<span style='background:{col};color:white;padding:2px 8px;"
+                            f"border-radius:4px;font-size:0.8em'>Page {key}</span> "
+                            f"{r['title']}",
+                            unsafe_allow_html=True,
+                        )
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # PAGE: VIEW DOCUMENT
+    # ═════════════════════════════════════════════════════════════════════════
+    elif nav == "📄 View Document":
+        st.markdown("# 📄 Knowledge Base Document")
+        st.caption(
+            "3-page oncology reference document indexed by the RAG system. "
+            "Use this to verify that chatbot answers are grounded in this content."
+        )
+
+        view_mode = st.radio(
+            "View", ["All Pages", "Page 1", "Page 2", "Page 3"], horizontal=True
+        )
+
+        pages_to_show = (
+            PAGES
+            if view_mode == "All Pages"
+            else [PAGES[int(view_mode[-1]) - 1]]
+        )
+
+        for page in pages_to_show:
+            color = PAGE_COLORS.get(page["page"], "#555")
+            st.markdown(
+                f"<div style='border-left:5px solid {color}; padding-left:12px;'>"
+                f"<h3 style='color:{color}'>Page {page['page']}: {page['title']}</h3>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            st.markdown("---")
+            st.text(page["content"])
+            st.markdown("---")
+
+        # Stats
+        with st.expander("📊 Index Statistics"):
+            st.metric("Total pages", len(PAGES))
+            st.metric("Total chunks indexed", len(chunks))
+            st.metric("Embedding model", "text-embedding-3-small")
+            st.metric("Vector DB", "FAISS (IndexFlatIP, cosine)")
+            st.metric("LLM", "deepseek-chat")
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # PAGE: ABOUT
+    # ═════════════════════════════════════════════════════════════════════════
+    elif nav == "ℹ️ About":
+        st.markdown("# ℹ️ About This App")
+
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown("""
+### 🏗️ Architecture
+| Component | Technology |
+|-----------|-----------|
+| **Frontend** | Streamlit |
+| **Embedding Model** | OpenAI `text-embedding-3-small` |
+| **Vector Database** | FAISS (IndexFlatIP, cosine similarity) |
+| **LLM** | DeepSeek Chat (`deepseek-chat`) |
+| **Chunking** | Character-level, 400 chars, 80 overlap |
+| **Retrieval** | Top-K (default 4) semantic search |
+
+### 📚 Knowledge Base
+3-page expert document covering:
+- **Page 1**: Cancer Biology – Hallmarks, Mutations, Cell Cycle
+- **Page 2**: Treatment Modalities – Surgery, Chemo, Targeted, Immunotherapy
+- **Page 3**: Screening, Staging, Liquid Biopsy, Emerging Therapies
+""")
+
+        with col2:
+            st.markdown("""
+### 🔄 RAG Pipeline Flow
+```
+User Question
+     ↓
+OpenAI Embeddings (text-embedding-3-small)
+     ↓
+FAISS Cosine Similarity Search
+     ↓
+Top-K Relevant Chunks Retrieved
+     ↓
+DeepSeek-chat (context-grounded prompt)
+     ↓
+Answer (cited, non-hallucinated)
+```
+
+### 🛡️ Hallucination Guardrails
+- LLM instructed to answer **ONLY from context**
+- Retrieval scores shown for transparency
+- "View Document" tab lets you verify grounding
+- System prompt enforces citation of page source
+""")
+
+        st.markdown("---")
+        st.markdown("""
+### 🚀 Deployment Notes
+- **Local**: set `OPENAI_API_KEY` and `DEEPSEEK_API_KEY` in `.env`
+- **Streamlit Cloud**: set both keys in **App Settings → Secrets**
+- No external database needed – FAISS index is rebuilt in-memory on startup
+- The `oncology_docs.py` file contains the hardcoded knowledge base
+""")
+
+
+if __name__ == "__main__":
+    main()

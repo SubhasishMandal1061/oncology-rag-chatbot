@@ -203,26 +203,55 @@ def stream_deepseek(messages: List[dict]):
                     continue
 
 
-def build_prompt(question: str, context_chunks: List[dict]) -> List[dict]:
+MEMORY_TURNS = 2   # number of past Q&A pairs to include in every prompt
+
+def build_prompt(
+    question: str,
+    context_chunks: List[dict],
+    history: List[dict] | None = None,
+) -> List[dict]:
+    """Build the messages list for DeepSeek.
+
+    history – list of previous {"role": ..., "content": ...} messages
+              (from st.session_state.messages, NOT including the current question).
+              The last MEMORY_TURNS * 2 entries (user + assistant pairs) are injected
+              between the system message and the new user question so DeepSeek can
+              handle follow-ups like "expand on point 3" or "compare with the previous answer".
+    """
     context_text = "\n\n---\n\n".join(
         f"[Source: Page {c['page']} – {c['title']}]\n{c['chunk']}"
         for c in context_chunks
     )
     system_msg = (
-        "You are an expert oncologist and cancer biologist. "
+        "You are an expert oncologist and cancer biologist with access to a curated knowledge base. "
         "Answer the user's question ONLY using the provided context excerpts. "
         "If the answer is not in the context, say so clearly. "
-        "Be precise, cite the page source when relevant, and do not hallucinate."
+        "You also have access to the recent conversation history — use it to resolve "
+        "follow-up references (e.g. 'expand on point 3', 'compare with the previous answer'). "
+        "Be precise, cite the page source when relevant, and do not hallucinate.\n\n"
+        f"KNOWLEDGE BASE CONTEXT:\n{context_text}"
     )
-    user_msg = (
-        f"CONTEXT:\n{context_text}\n\n"
-        f"QUESTION: {question}\n\n"
-        "Provide a thorough, well-structured answer based solely on the context above."
-    )
-    return [
-        {"role": "system", "content": system_msg},
-        {"role": "user",   "content": user_msg},
-    ]
+
+    messages: List[dict] = [{"role": "system", "content": system_msg}]
+
+    # Inject last MEMORY_TURNS Q&A pairs from prior conversation
+    if history:
+        # Keep only full user+assistant pairs; drop any trailing lone user message
+        paired = history[: len(history) - (len(history) % 2)]
+        # Grab the last MEMORY_TURNS pairs (= last MEMORY_TURNS*2 messages)
+        recent = paired[-(MEMORY_TURNS * 2):]
+        for msg in recent:
+            messages.append({"role": msg["role"], "content": msg["content"]})
+
+    # Current question
+    messages.append({
+        "role": "user",
+        "content": (
+            f"QUESTION: {question}\n\n"
+            "Provide a thorough, well-structured answer based solely on the context above."
+        ),
+    })
+    return messages
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -327,7 +356,10 @@ def main():
                     )
 
                 # Stream tokens live – collect into full string for history
-                prompt_messages = build_prompt(user_input, retrieved)
+                # Pass conversation history (all msgs BEFORE this question)
+                # so the model can handle follow-ups.
+                prior_history = st.session_state.messages[:-1]  # exclude current user msg
+                prompt_messages = build_prompt(user_input, retrieved, history=prior_history)
                 answer_chunks = []
 
                 def _token_gen():
@@ -428,6 +460,8 @@ def main():
 | **LLM** | DeepSeek Chat (`deepseek-flash`) |
 | **Chunking** | Character-level, 400 chars, 80 overlap |
 | **Retrieval** | Top-K (default 4) semantic search |
+| **Chat Memory** | Last 2 Q&A turns injected into every prompt |
+| **Streaming** | DeepSeek SSE → `st.write_stream()` |
 
 ### 📚 Knowledge Base
 3-page expert document covering:

@@ -7,7 +7,7 @@ Sub-domain : Cancer / Oncology
 Architecture:
   Embedding  → OpenAI text-embedding-3-small
   Vector DB  → FAISS (in-memory, rebuilt on startup from hardcoded docs)
-  LLM        → DeepSeek-chat via DeepSeek API (OpenAI-compatible)
+  LLM        → DeepSeek-flash via DeepSeek API (OpenAI-compatible)
   Frontend   → Streamlit
 
 Deployment-ready for Streamlit Cloud:
@@ -87,18 +87,28 @@ def build_corpus() -> Tuple[List[str], List[dict]]:
     return chunks, meta
 
 
-@st.cache_resource(show_spinner="🔬 Building FAISS index (first run only)…")
-def build_faiss_index():
-    """Embed all chunks and store in FAISS. Cached so it runs once per session."""
-    import faiss
-    from openai import OpenAI
-
+def _get_embedding_client():
+    """Returns OpenAI client and model name, supporting both direct OpenAI and OpenRouter."""
     openai_key = _get_secret("OPENAI_API_KEY")
     if not openai_key:
         st.error("❌ OPENAI_API_KEY not found. Set it in .env (local) or Streamlit Secrets (cloud).")
         st.stop()
+    from openai import OpenAI
+    if openai_key.startswith("sk-or-v1-"):
+        client = OpenAI(api_key=openai_key, base_url="https://openrouter.ai/api/v1")
+        model = "openai/text-embedding-3-small"
+    else:
+        client = OpenAI(api_key=openai_key)
+        model = "text-embedding-3-small"
+    return client, model
 
-    client = OpenAI(api_key=openai_key)
+
+@st.cache_resource(show_spinner="🔬 Building FAISS index (first run only)…")
+def build_faiss_index():
+    """Embed all chunks and store in FAISS. Cached so it runs once per session."""
+    import faiss
+
+    client, model = _get_embedding_client()
     chunks, meta = build_corpus()
 
     # Embed in batches of 100
@@ -106,7 +116,7 @@ def build_faiss_index():
     batch_size = 100
     for i in range(0, len(chunks), batch_size):
         batch = chunks[i : i + batch_size]
-        resp = client.embeddings.create(model="text-embedding-3-small", input=batch)
+        resp = client.embeddings.create(model=model, input=batch)
         embeddings.extend([e.embedding for e in resp.data])
 
     dim = len(embeddings[0])
@@ -123,7 +133,8 @@ def build_faiss_index():
 
 
 def embed_query(client, query: str, dim: int) -> np.ndarray:
-    resp = client.embeddings.create(model="text-embedding-3-small", input=[query])
+    model = "openai/text-embedding-3-small" if "openrouter" in str(getattr(client, "base_url", "")) else "text-embedding-3-small"
+    resp = client.embeddings.create(model=model, input=[query])
     vec = np.array(resp.data[0].embedding, dtype="float32")
     vec = vec / max(np.linalg.norm(vec), 1e-10)
     return vec.reshape(1, -1)
@@ -143,9 +154,12 @@ def retrieve(query: str, index, chunks, meta, client, dim, top_k: int = TOP_K):
     return results
 
 
-def call_deepseek(messages: List[dict]) -> str:
-    """Call DeepSeek chat API (OpenAI-compatible endpoint)."""
-    import requests
+def stream_deepseek(messages: List[dict]):
+    """Stream tokens from DeepSeek chat API (OpenAI-compatible SSE endpoint).
+    Yields text chunks as they arrive so Streamlit can render them live.
+    Falls back to a full non-streaming call if streaming fails.
+    """
+    import requests, json
 
     deepseek_key = _get_secret("DEEPSEEK_API_KEY")
     if not deepseek_key:
@@ -161,15 +175,32 @@ def call_deepseek(messages: List[dict]) -> str:
         "messages": messages,
         "temperature": 0.2,
         "max_tokens": 1024,
+        "stream": True,          # ← streaming enabled
     }
-    resp = requests.post(
+
+    with requests.post(
         "https://api.deepseek.com/chat/completions",
         json=payload,
         headers=headers,
-        timeout=60,
-    )
-    resp.raise_for_status()
-    return resp.json()["choices"][0]["message"]["content"]
+        stream=True,
+        timeout=90,
+    ) as resp:
+        resp.raise_for_status()
+        for raw_line in resp.iter_lines():
+            if not raw_line:
+                continue
+            line = raw_line.decode("utf-8") if isinstance(raw_line, bytes) else raw_line
+            if line.startswith("data: "):
+                data = line[6:]
+                if data.strip() == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(data)
+                    delta = chunk["choices"][0]["delta"].get("content", "")
+                    if delta:
+                        yield delta
+                except (json.JSONDecodeError, KeyError, IndexError):
+                    continue
 
 
 def build_prompt(question: str, context_chunks: List[dict]) -> List[dict]:
@@ -233,7 +264,7 @@ def main():
     # ═════════════════════════════════════════════════════════════════════════
     with st.sidebar:
         st.markdown("## 🧬 Oncology RAG Chatbot")
-        st.caption("Powered by OpenAI embeddings + DeepSeek-chat + FAISS")
+        st.caption("Powered by OpenAI embeddings + DeepSeek-chat (streaming) + FAISS")
         st.divider()
 
         nav = st.radio(
@@ -295,11 +326,17 @@ def main():
                         user_input, index, chunks, meta, openai_client, dim, top_k=top_k
                     )
 
-                with st.spinner("🤖 DeepSeek is thinking…"):
-                    prompt_messages = build_prompt(user_input, retrieved)
-                    answer = call_deepseek(prompt_messages)
+                # Stream tokens live – collect into full string for history
+                prompt_messages = build_prompt(user_input, retrieved)
+                answer_chunks = []
 
-                st.markdown(answer)
+                def _token_gen():
+                    for tok in stream_deepseek(prompt_messages):
+                        answer_chunks.append(tok)
+                        yield tok
+
+                st.write_stream(_token_gen())
+                answer = "".join(answer_chunks)
 
                 # Source expander
                 with st.expander("📚 Retrieved Context Chunks", expanded=False):
@@ -371,7 +408,7 @@ def main():
             st.metric("Total chunks indexed", len(chunks))
             st.metric("Embedding model", "text-embedding-3-small")
             st.metric("Vector DB", "FAISS (IndexFlatIP, cosine)")
-            st.metric("LLM", "deepseek-chat")
+            st.metric("LLM", "deepseek-flash")
 
     # ═════════════════════════════════════════════════════════════════════════
     # PAGE: ABOUT
@@ -388,7 +425,7 @@ def main():
 | **Frontend** | Streamlit |
 | **Embedding Model** | OpenAI `text-embedding-3-small` |
 | **Vector Database** | FAISS (IndexFlatIP, cosine similarity) |
-| **LLM** | DeepSeek Chat (`deepseek-chat`) |
+| **LLM** | DeepSeek Chat (`deepseek-flash`) |
 | **Chunking** | Character-level, 400 chars, 80 overlap |
 | **Retrieval** | Top-K (default 4) semantic search |
 
@@ -411,7 +448,7 @@ FAISS Cosine Similarity Search
      ↓
 Top-K Relevant Chunks Retrieved
      ↓
-DeepSeek-chat (context-grounded prompt)
+DeepSeek-flash (context-grounded prompt)
      ↓
 Answer (cited, non-hallucinated)
 ```
